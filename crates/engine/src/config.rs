@@ -194,6 +194,10 @@ pub struct SiteLogin {
 
 pub const MAIN_QUEUE: u64 = 1;
 
+fn default_true() -> bool {
+    true
+}
+
 /// Bump when defaults change in a way old settings files should pick up.
 const SETTINGS_VERSION: u32 = 4;
 
@@ -245,11 +249,17 @@ pub struct Settings {
     pub show_progress_window: bool,
     pub queues: Vec<QueueDef>,
     /// 0 Light, 1 Dark, 2 Ocean, 3 Midnight, 4 Forest, 5 Black, 6 Sunset,
-    /// 7 Teal night, 8 Rose, 9 Cyber Purple, 10 Neon Blue
+    /// 7 Teal night, 8 Rose, 9 Cyber Purple, 10 Neon Blue, 11 Space Portal
     pub theme: u32,
-    /// Progress HUD theme: 0 Classic (Default), 1 Cyber Purple (Neon Dark), 2 Neon Blue (Space Dark)
+    /// Progress HUD theme: 0 Classic, 1 Cyber Purple, 2 Neon Blue, 3 Space Portal (Default)
     #[serde(default)]
     pub progress_theme: u32,
+    /// Enable gentle portal swirl & glow animations (can be disabled for zero animation overhead)
+    #[serde(default = "default_true")]
+    pub ui_animations: bool,
+    /// Marks that the Space Portal UI default has been applied once on upgrade
+    #[serde(default)]
+    pub space_ui_applied: bool,
     /// how solid the main window is, 50..=100 (%)
     pub opacity: u32,
     /// size of all texts, 80..=150 (%)
@@ -384,8 +394,10 @@ impl Default for Settings {
             min_split_kb: 256,
             schedule: Schedule::default(),
             show_progress_window: true,
-            theme: 0,
-            progress_theme: 0,
+            theme: 11,
+            progress_theme: 3,
+            ui_animations: true,
+            space_ui_applied: true,
             opacity: 100,
             font_scale: 100,
             font_family: String::new(),
@@ -507,6 +519,11 @@ impl Settings {
         }
         if s.columns.is_empty() {
             s.columns = DEFAULT_COLUMNS.iter().map(|c| c.to_string()).collect();
+        }
+        if !s.space_ui_applied {
+            s.progress_theme = 3;
+            s.theme = 11;
+            s.space_ui_applied = true;
         }
         if s.limiter_on_startup {
             s.speed_limit_on = true;
@@ -753,15 +770,17 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("settings.json");
 
-        for (hud, mode) in [(0u32, 0u32), (1, 9), (2, 10)] {
+        for (hud, mode) in [(0u32, 0u32), (1, 9), (2, 10), (3, 11)] {
             let mut s = Settings::default();
             s.progress_theme = hud;
             s.theme = mode;
+            s.ui_animations = hud != 0;
             s.save(&path).unwrap();
 
             let loaded = Settings::load(&path);
             assert_eq!(loaded.progress_theme, hud);
             assert_eq!(loaded.theme, mode);
+            assert_eq!(loaded.ui_animations, hud != 0);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

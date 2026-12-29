@@ -463,14 +463,136 @@ pub fn netscape_cookies(cookies: &[BrowserCookie]) -> String {
     out
 }
 
+/// Find a JavaScript runtime (`deno`, `node`, `bun`, `quickjs`) for yt-dlp's
+/// YouTube EJS challenge solver. yt-dlp 2026+ only enables `deno` by default;
+/// passing `--js-runtimes <name>:<path>` lets yt-dlp use Node.js / Bun / QuickJS
+/// or a bundled Deno so all YouTube adaptive qualities (720p–4K, 60fps) resolve.
+pub fn find_js_runtime() -> Option<String> {
+    static CACHE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    if let Ok(guard) = CACHE.lock() {
+        if let Some(ref spec) = *guard {
+            if let Some((_, p)) = spec.split_once(':') {
+                if Path::new(p).exists() {
+                    return Some(spec.clone());
+                }
+            } else {
+                return Some(spec.clone());
+            }
+        }
+    }
+    let found = detect_js_runtime();
+    if let Some(ref spec) = found {
+        if let Ok(mut guard) = CACHE.lock() {
+            *guard = Some(spec.clone());
+        }
+    }
+    found
+}
+
+fn detect_js_runtime() -> Option<String> {
+    let exe_suffix = if cfg!(windows) { ".exe" } else { "" };
+    // 1. Check bundled tools directories first (deno, node, bun, qjs)
+    for (runtime, bin) in [("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")] {
+        if let Some(p) = crate::tools::bundled(bin) {
+            return Some(format!("{runtime}:{}", p.display()));
+        }
+    }
+    // 2. Check common standard installation paths on Windows
+    #[cfg(windows)]
+    {
+        let mut candidates: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let p = std::path::PathBuf::from(profile);
+            candidates.push(("deno", p.join(".deno").join("bin").join("deno.exe")));
+            candidates.push(("bun", p.join(".bun").join("bin").join("bun.exe")));
+        }
+        if let Some(pf) = std::env::var_os("ProgramFiles") {
+            candidates.push(("node", std::path::PathBuf::from(pf).join("nodejs").join("node.exe")));
+        }
+        if let Some(pf86) = std::env::var_os("ProgramFiles(x86)") {
+            candidates.push(("node", std::path::PathBuf::from(pf86).join("nodejs").join("node.exe")));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let l = std::path::PathBuf::from(local);
+            candidates.push(("node", l.join("Programs").join("nodejs").join("node.exe")));
+            candidates.push(("deno", l.join("Microsoft").join("WinGet").join("Links").join("deno.exe")));
+        }
+        for (runtime, path) in candidates {
+            if path.is_file() {
+                return Some(format!("{runtime}:{}", path.display()));
+            }
+        }
+    }
+    // 3. Probe PATH
+    for (runtime, bin) in [("deno", "deno"), ("node", "node"), ("bun", "bun"), ("quickjs", "qjs")] {
+        let mut cmd = Command::new(format!("{bin}{exe_suffix}"));
+        cmd.arg("--version");
+        hide_window(&mut cmd);
+        if cmd.output().map(|o| o.status.success()).unwrap_or(false) {
+            return Some(runtime.to_string());
+        }
+    }
+    None
+}
+
+/// True for YouTube watch / shorts / live / embed / youtu.be URLs.
+pub fn is_youtube_url(url: &str) -> bool {
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if host == "youtu.be" || host.ends_with(".youtu.be") {
+        return u.path().len() > 1;
+    }
+    if host == "youtube.com" || host.ends_with(".youtube.com") || host == "youtube-nocookie.com" {
+        let p = u.path();
+        return u.query_pairs().any(|(k, v)| k == "v" && !v.is_empty())
+            || p.starts_with("/shorts/")
+            || p.starts_with("/live/")
+            || p.starts_with("/embed/");
+    }
+    false
+}
+
+/// True for well-known video page URLs (YouTube, Vimeo, Dailymotion, TikTok, etc.)
+/// where pasting the page link in "Add URL" should resolve video qualities via yt-dlp.
+pub fn is_video_page_url(url: &str) -> bool {
+    if is_youtube_url(url) {
+        return true;
+    }
+    let Ok(u) = url::Url::parse(url.trim()) else { return false };
+    let host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    let p = u.path().to_ascii_lowercase();
+    (host.ends_with("vimeo.com") && p.trim_start_matches('/').chars().next().is_some_and(|c| c.is_ascii_digit()))
+        || (host.ends_with("dailymotion.com") && p.contains("/video/"))
+        || (host == "dai.ly" && p.len() > 1)
+        || (host.ends_with("tiktok.com") && p.contains("/video/"))
+        || (host.ends_with("instagram.com") && (p.starts_with("/reel/") || p.starts_with("/reels/") || p.starts_with("/tv/")))
+        || (host.ends_with("facebook.com") && (p.contains("/videos/") || p.starts_with("/watch") || p.starts_with("/reel/")))
+        || (host == "fb.watch" && p.len() > 1)
+        || ((host.ends_with("twitter.com") || host.ends_with("x.com")) && p.contains("/status/"))
+        || (host.ends_with("twitch.tv") && (p.starts_with("/videos/") || p.contains("/clip/")))
+}
+
 /// The arguments for looking at one page. `--ignore-config`: settings files
 /// of yt-dlp on the computer (which could add `--exec` and the like) are not
 /// read; `--`: the address can never be taken for an option.
 fn resolve_args(page_url: &str, cookie_file: Option<&Path>, referer: Option<&str>) -> Vec<std::ffi::OsString> {
+    resolve_args_with_js(page_url, cookie_file, referer, find_js_runtime().as_deref())
+}
+
+fn resolve_args_with_js(
+    page_url: &str,
+    cookie_file: Option<&Path>,
+    referer: Option<&str>,
+    js_runtime: Option<&str>,
+) -> Vec<std::ffi::OsString> {
     let mut a: Vec<std::ffi::OsString> = ["--ignore-config", "-J", "--no-playlist", "--no-warnings", "--no-progress", "--no-cache-dir", "--socket-timeout", "20"]
         .iter()
         .map(Into::into)
         .collect();
+    if let Some(js) = js_runtime {
+        a.push("--js-runtimes".into());
+        a.push(js.into());
+    }
     if let Some(c) = cookie_file {
         a.push("--cookies".into());
         a.push(c.into());
@@ -490,6 +612,10 @@ fn playlist_args(url: &str, cookie_file: Option<&Path>) -> Vec<std::ffi::OsStrin
         .iter()
         .map(Into::into)
         .collect();
+    if let Some(js) = find_js_runtime() {
+        a.push("--js-runtimes".into());
+        a.push(js.into());
+    }
     if let Some(c) = cookie_file {
         a.push("--cookies".into());
         a.push(c.into());
@@ -690,7 +816,31 @@ fn resolve_now(page_url: &str, cookies: Option<&[BrowserCookie]>, referer: Optio
         .ok_or_else(|| anyhow!("yt-dlp.exe is missing. Qivora Download Manager gets it by itself in a minute (internet needed), then try again"))?;
     let cookies = cookies.filter(|c| !c.is_empty());
     let json = with_cookies(page_url, cookies, |file| run_ytdlp(&tool, page_url, file, referer))?;
-    let info = build_options(&json);
+    let mut info = build_options(&json);
+
+    // On YouTube, an anonymous request can occasionally return only 360p (no adaptive
+    // HD/Full HD/4K streams). If browser cookies are available, retry once with cookies
+    // and keep whichever result provides higher resolution / more qualities.
+    if is_youtube_url(page_url) {
+        let max_h = info.options.iter().map(height_of).max().unwrap_or(0);
+        if max_h <= 360 || info.options.len() <= 3 {
+            let list = cookies.map(<[BrowserCookie]>::to_vec).or_else(|| remembered_cookies(page_url));
+            if let Some(list) = list.filter(|c| !c.is_empty()) {
+                if let Ok(file) = cookie_file(&list) {
+                    let retry = run_ytdlp(&tool, page_url, Some(&file), referer);
+                    let _ = std::fs::remove_file(&file);
+                    if let Ok(json2) = retry {
+                        let info2 = build_options(&json2);
+                        let max_h2 = info2.options.iter().map(height_of).max().unwrap_or(0);
+                        if max_h2 > max_h || info2.options.len() > info.options.len() {
+                            info = info2;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if info.options.is_empty() {
         bail!("no downloadable video was found on this page");
     }
@@ -1010,6 +1160,16 @@ mod tests {
         let p: Vec<String> = playlist_args("-o x", None).iter().map(|x| x.to_string_lossy().into_owned()).collect();
         assert_eq!(p[0], "--ignore-config");
         assert_eq!(&p[p.len() - 2..], ["--", "-o x"]);
+        let js_a: Vec<String> = resolve_args_with_js("https://www.youtube.com/watch?v=dQw4w9WgXcQ", None, None, Some("node:C:\\node.exe"))
+            .iter()
+            .map(|x| x.to_string_lossy().into_owned())
+            .collect();
+        assert!(js_a.windows(2).any(|w| w[0] == "--js-runtimes" && w[1] == "node:C:\\node.exe"));
+        assert!(is_youtube_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_youtube_url("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(is_youtube_url("https://www.youtube.com/shorts/abc123456"));
+        assert!(!is_youtube_url("https://www.youtube.com/"));
+        assert!(!is_video_page_url("https://example.com/archive.zip"));
     }
 
     #[test]

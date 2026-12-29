@@ -617,15 +617,16 @@ async function patchYt(tabId, videoId, change) {
   pushToTab(tabId);
 }
 
-async function resolveYoutube(tabId, pageUrl) {
+async function resolveYoutube(tabId, pageUrl, forceRetry = false) {
   const videoId = videoIdOf(pageUrl);
-  if (!videoId || !/(^|\.)youtube\.com$/i.test(new URL(pageUrl).hostname)) return;
+  if (!videoId || !isYoutube(pageUrl)) return;
   const key = `yt_${tabId}`;
   const state = (await chrome.storage.session.get(key))[key];
-  if (state && state.videoId === videoId && (state.resolved || state.resolveError)) return;
+  const recentErr = state && state.resolveError && !forceRetry && state.resolveErrorAt && Date.now() - state.resolveErrorAt < 8000;
+  if (state && state.videoId === videoId && (state.resolved || recentErr)) return;
   if (resolving.get(tabId) === videoId) return;
   resolving.set(tabId, videoId);
-  await patchYt(tabId, videoId, { resolving: true, resolveError: null });
+  await patchYt(tabId, videoId, { resolving: true, resolveError: null, resolveErrorAt: 0 });
   let change;
   try {
     change = await askApp(`https://www.youtube.com/watch?v=${videoId}`);
@@ -634,6 +635,7 @@ async function resolveYoutube(tabId, pageUrl) {
   } finally {
     if (resolving.get(tabId) === videoId) resolving.delete(tabId);
   }
+  if (change.resolveError) change.resolveErrorAt = Date.now();
   // the user may have moved on to another video meanwhile
   const now = await chrome.tabs.get(tabId).catch(() => null);
   if (now && videoIdOf(now.url) === videoId) await patchYt(tabId, videoId, { resolving: false, ...change });
@@ -792,7 +794,7 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === "swiftget-video") {
     if (!tab) return;
     // find the qualities and open the panel on the page
-    if (isYoutube(tab.url)) resolveYoutube(tab.id, tab.url);
+    if (isYoutube(tab.url)) resolveYoutube(tab.id, tab.url, true);
     else resolvePage(tab.id, info.frameUrl && info.frameUrl !== tab.url ? tab.url : tab.url);
     chrome.tabs.sendMessage(tab.id, { type: "swiftget-open-panel" }).catch(() => {});
     pushToTab(tab.id);

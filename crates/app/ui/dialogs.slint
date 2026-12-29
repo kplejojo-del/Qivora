@@ -2024,6 +2024,8 @@ export component SettingsDialog inherits ThemedWindow {
     // Torrents tab
     in-out property <int> seed-minutes;
     in-out property <int> torrent-upload;
+    // Appearance animations
+    in-out property <bool> ui-animations: true;
     in property <string> message;
 
     callback browse(string);
@@ -2079,12 +2081,19 @@ export component SettingsDialog inherits ThemedWindow {
                             text: @tr("Theme");
                         }
                         ComboBox {
-                            width: 220px;
-                            model: [@tr("Light"), @tr("Dark"), @tr("Ocean blue"), @tr("Midnight purple"), @tr("Forest green"), @tr("Black"), @tr("Sunset"), @tr("Teal night"), @tr("Rose"), @tr("Cyber Purple (Neon Dark)"), @tr("Neon Blue (Space Dark)")];
+                            width: 240px;
+                            model: [@tr("Light"), @tr("Dark"), @tr("Ocean blue"), @tr("Midnight purple"), @tr("Forest green"), @tr("Black"), @tr("Sunset"), @tr("Teal night"), @tr("Rose"), @tr("Cyber Purple (Neon Dark)"), @tr("Neon Blue (Space Dark)"), @tr("Space Portal (Cosmic UI)")];
                             current-index <=> root.theme;
                         }
                         Rectangle {
                             horizontal-stretch: 1;
+                        }
+                    }
+                    CheckBox {
+                        text: @tr("Enable portal and glow animations");
+                        checked <=> root.ui-animations;
+                        toggled => {
+                            root.preview-look();
                         }
                     }
                     HRow {

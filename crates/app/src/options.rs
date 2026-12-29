@@ -52,6 +52,7 @@ fn fill(ui: &Ui, d: &SettingsDialog, s: &Settings) {
     // General
     d.set_language(crate::i18n::index_of(crate::i18n::effective(&s.language)) as i32);
     d.set_theme(s.theme as i32);
+    d.set_ui_animations(s.ui_animations);
     d.set_window_opacity(s.opacity.clamp(50, 100) as f32);
     d.set_text_size(s.font_scale.clamp(80, 150) as f32);
     d.set_font_index(crate::FONTS.iter().position(|f| *f == s.font_family).unwrap_or(0) as i32);
@@ -144,11 +145,14 @@ fn read(ui: &Ui, d: &SettingsDialog, mut s: Settings) -> Result<Settings, String
     }
     // General
     s.language = crate::i18n::LANGS[(d.get_language().max(0) as usize).min(crate::i18n::LANGS.len() - 1)].0.into();
-    s.theme = d.get_theme().clamp(0, 10) as u32;
+    s.theme = d.get_theme().clamp(0, 11) as u32;
+    s.ui_animations = d.get_ui_animations();
     if s.theme == 9 {
         s.progress_theme = 1;
     } else if s.theme == 10 {
         s.progress_theme = 2;
+    } else if s.theme == 11 {
+        s.progress_theme = 3;
     } else if s.theme == 0 {
         s.progress_theme = 0;
     }
@@ -239,15 +243,17 @@ fn read(ui: &Ui, d: &SettingsDialog, mut s: Settings) -> Result<Settings, String
 
 /// The look the Options window shows now (not saved yet).
 fn look_of(d: &SettingsDialog) -> crate::Look {
-    let mode = d.get_theme().clamp(0, 10);
+    let mode = d.get_theme().clamp(0, 11);
     let progress_theme = match mode {
         9 => 1,
         10 => 2,
+        11 => 3,
         _ => 0,
     };
     crate::Look {
         mode,
         progress_theme,
+        animations: d.get_ui_animations(),
         scale: (d.get_text_size().round() as u32).clamp(80, 150) as f32 / 100.0,
         family: crate::FONTS.get(d.get_font_index().max(0) as usize).copied().unwrap_or("").to_string(),
         background: d.get_bg_image().to_string(),

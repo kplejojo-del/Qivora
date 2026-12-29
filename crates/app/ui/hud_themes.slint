@@ -67,32 +67,44 @@ export global HudPalette {
     out property <color> bar-tip: !blue ? #FDF4FF : #E0FFF4;
     out property <color> bar-glow: !blue ? #D946EFAA : #00FF87AA;
 
-    // Action buttons
+    // Action buttons (harmonized dark glassmorphic HUD pills with glowing rims)
     out property <brush> hide-bg: !blue
         ? @linear-gradient(180deg, #210F42 0%, #14082B 100%)
         : @linear-gradient(180deg, #0B1F40 0%, #061229 100%);
     out property <brush> hide-hover: !blue
         ? @linear-gradient(180deg, #2E155C 0%, #1B0B3B 100%)
         : @linear-gradient(180deg, #102D5C 0%, #091B3B 100%);
-    out property <color> hide-border: !blue ? #A855F788 : #00D2FF99;
+    out property <color> hide-border: !blue ? #A855F780 : #00D2FF88;
 
     out property <brush> pause-bg: !blue
-        ? @linear-gradient(90deg, #5B21B6 0%, #8B5CF6 50%, #7C3AED 100%)
-        : @linear-gradient(90deg, #1D4ED8 0%, #0284C7 55%, #00B4DB 100%);
+        ? @linear-gradient(180deg, #2E145E 0%, #190A38 100%)
+        : @linear-gradient(180deg, #0D2B59 0%, #071938 100%);
     out property <brush> pause-hover: !blue
-        ? @linear-gradient(90deg, #6D28D9 0%, #A855F7 50%, #9333EA 100%)
-        : @linear-gradient(90deg, #2563EB 0%, #039BE5 55%, #00D2FF 100%);
-    out property <color> pause-border: !blue ? #DDD6FEAA : #7DD3FCAA;
-    out property <color> pause-glow: !blue ? #8B5CF666 : #00D2FF66;
+        ? @linear-gradient(180deg, #3D1B7A 0%, #230E4D 100%)
+        : @linear-gradient(180deg, #133B78 0%, #0A244F 100%);
+    out property <color> pause-border: !blue ? #A855F7BB : #00D2FFBB;
+    out property <color> pause-icon: !blue ? #D8B4FE : #00D2FF;
+    out property <color> pause-glow: !blue ? #8B5CF640 : #00D2FF38;
+
+    out property <brush> resume-bg: !blue
+        ? @linear-gradient(180deg, #3B1366 0%, #200A3E 100%)
+        : @linear-gradient(180deg, #083D3B 0%, #052228 100%);
+    out property <brush> resume-hover: !blue
+        ? @linear-gradient(180deg, #4E1985 0%, #2C0E54 100%)
+        : @linear-gradient(180deg, #0C5450 0%, #073138 100%);
+    out property <color> resume-border: !blue ? #E879F9CC : #00FF87CC;
+    out property <color> resume-icon: !blue ? #F0ABFC : #00FF87;
+    out property <color> resume-glow: !blue ? #D946EF45 : #00FF8738;
 
     out property <brush> cancel-bg: !blue
-        ? @linear-gradient(90deg, #881337 0%, #E11D48 55%, #BE185D 100%)
-        : @linear-gradient(90deg, #3B0764 0%, #6D28D9 42%, #9F1239 100%);
+        ? @linear-gradient(180deg, #321029 0%, #1B0819 100%)
+        : @linear-gradient(180deg, #281222 0%, #130A16 100%);
     out property <brush> cancel-hover: !blue
-        ? @linear-gradient(90deg, #9F1239 0%, #F43F5E 55%, #DB2777 100%)
-        : @linear-gradient(90deg, #4C1D95 0%, #7C3AED 42%, #BE123C 100%);
-    out property <color> cancel-border: !blue ? #FDA4AF88 : #F43F5E88;
-    out property <color> cancel-glow: !blue ? #E11D4855 : #BE123C55;
+        ? @linear-gradient(180deg, #461538 0%, #270B22 100%)
+        : @linear-gradient(180deg, #3B172C 0%, #1F0D1E 100%);
+    out property <color> cancel-border: !blue ? #F43F5E88 : #FB718588;
+    out property <color> cancel-icon: !blue ? #FDA4AF : #FB7185;
+    out property <color> cancel-glow: !blue ? #E11D4833 : #F43F5E2E;
 
     // Connections table & footer
     out property <color> table-bg: !blue ? #0E0520EE : #061024EE;
@@ -327,9 +339,9 @@ export component ThemeSelectorCard inherits Rectangle {
     height: box.preferred-height;
     border-radius: 12px;
     border-width: 1px;
-    border-color: root.dark-card ? HudPalette.card-border : #cbd5e1;
+    border-color: root.dark-card ? (Theme.hud-theme == 3 ? #22D3EE66 : HudPalette.card-border) : #cbd5e1;
     background: root.dark-card
-        ? (Theme.hud-theme == 2 ? #081730F8 : #15092DF8)
+        ? (Theme.hud-theme == 3 ? #081328F8 : (Theme.hud-theme == 2 ? #081730F8 : #15092DF8))
         : #FFFFFFFA;
     drop-shadow-blur: 18px;
     drop-shadow-color: #00000088;
@@ -348,6 +360,16 @@ export component ThemeSelectorCard inherits Rectangle {
             font-size: 10.5px * Theme.font-scale;
             font-weight: 700;
             color: root.dark-card ? HudPalette.text-sub : #64748b;
+        }
+
+        ThemeChoiceItem {
+            title: @tr("Space Portal (Cosmic UI)");
+            subtitle: @tr("Cosmic stargate portal & live graph");
+            swatch-a: #00F0FF;
+            swatch-b: #A855F7;
+            selected: root.current-hud-theme == 3;
+            dark-surface: root.dark-card;
+            clicked => { root.pick-theme(3); }
         }
 
         ThemeChoiceItem {
@@ -657,24 +679,30 @@ component HudStatBox inherits Rectangle {
 component HudPillButton inherits Rectangle {
     in property <string> text;
     in property <string> glyph: "";
+    in property <string> trailing-glyph: "";
     in property <color> glyph-tint: #FFFFFF;
-    in property <string> variant: "neutral"; // "neutral", "pause", "cancel"
+    in property <string> variant: "neutral"; // "neutral", "pause", "resume", "cancel"
+    in property <length> min-pill-width: 92px;
     callback clicked();
 
     height: 32px;
-    min-width: content.preferred-width + 28px;
+    width: max(root.min-pill-width, content.preferred-width);
     border-radius: 16px;
     border-width: 1px;
     border-color: root.variant == "pause" ? HudPalette.pause-border
+        : root.variant == "resume" ? HudPalette.resume-border
         : root.variant == "cancel" ? HudPalette.cancel-border
         : HudPalette.hide-border;
     background: root.variant == "pause"
         ? (ta.has-hover ? HudPalette.pause-hover : HudPalette.pause-bg)
-        : root.variant == "cancel"
-            ? (ta.has-hover ? HudPalette.cancel-hover : HudPalette.cancel-bg)
-            : (ta.has-hover ? HudPalette.hide-hover : HudPalette.hide-bg);
-    drop-shadow-blur: root.variant == "neutral" ? 6px : 12px;
+        : root.variant == "resume"
+            ? (ta.has-hover ? HudPalette.resume-hover : HudPalette.resume-bg)
+            : root.variant == "cancel"
+                ? (ta.has-hover ? HudPalette.cancel-hover : HudPalette.cancel-bg)
+                : (ta.has-hover ? HudPalette.hide-hover : HudPalette.hide-bg);
+    drop-shadow-blur: root.variant == "neutral" ? 5px : 10px;
     drop-shadow-color: root.variant == "pause" ? HudPalette.pause-glow
+        : root.variant == "resume" ? HudPalette.resume-glow
         : root.variant == "cancel" ? HudPalette.cancel-glow
         : HudPalette.card-glow;
 
@@ -685,10 +713,32 @@ component HudPillButton inherits Rectangle {
         clicked => { root.clicked(); }
     }
 
-    content := HRow {
+    content := HorizontalLayout {
+        padding-left: 15px;
+        padding-right: 15px;
         alignment: center;
-        spacing: 6px;
-        if root.glyph != "": VerticalLayout {
+        spacing: 7px;
+
+        if root.glyph == "pause": VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                spacing: 3px;
+                Rectangle {
+                    width: 2.6px;
+                    height: 10px;
+                    border-radius: 1px;
+                    background: root.glyph-tint;
+                }
+                Rectangle {
+                    width: 2.6px;
+                    height: 10px;
+                    border-radius: 1px;
+                    background: root.glyph-tint;
+                }
+            }
+        }
+
+        if root.glyph != "" && root.glyph != "pause": VerticalLayout {
             alignment: center;
             Glyph {
                 width: 13px;
@@ -697,12 +747,23 @@ component HudPillButton inherits Rectangle {
                 tint: root.glyph-tint;
             }
         }
+
         Text {
             text: root.text;
             vertical-alignment: center;
             font-size: 11.5px * Theme.font-scale;
             font-weight: 700;
             color: #FFFFFF;
+        }
+
+        if root.trailing-glyph != "": VerticalLayout {
+            alignment: center;
+            Glyph {
+                width: 12px;
+                height: 12px;
+                kind: root.trailing-glyph;
+                tint: HudPalette.text-sub;
+            }
         }
     }
 }
@@ -1372,6 +1433,7 @@ export component HudDetailsView inherits Rectangle {
                             glyph: root.show-details ? "caret-up" : "caret-down";
                             glyph-tint: HudPalette.icon-tint;
                             variant: "neutral";
+                            min-pill-width: 132px;
                             clicked => {
                                 root.show-details = !root.show-details;
                                 root.details-toggled();
@@ -1386,7 +1448,9 @@ export component HudDetailsView inherits Rectangle {
                         HudPillButton {
                             text: @tr("Pause");
                             glyph: "pause";
+                            glyph-tint: HudPalette.pause-icon;
                             variant: "pause";
+                            min-pill-width: 114px;
                             clicked => { root.pause(); }
                         }
                     }
@@ -1396,7 +1460,9 @@ export component HudDetailsView inherits Rectangle {
                         HudPillButton {
                             text: @tr("Resume");
                             glyph: "play";
-                            variant: "pause";
+                            glyph-tint: HudPalette.resume-icon;
+                            variant: "resume";
+                            min-pill-width: 114px;
                             clicked => { root.resume(); }
                         }
                     }
@@ -1406,8 +1472,9 @@ export component HudDetailsView inherits Rectangle {
                         HudPillButton {
                             text: root.state == 3 ? @tr("Close") : @tr("Cancel");
                             glyph: "close";
-                            glyph-tint: #FDA4AF;
+                            glyph-tint: HudPalette.cancel-icon;
                             variant: "cancel";
+                            min-pill-width: 114px;
                             clicked => {
                                 if (root.state == 3) {
                                     root.close-window();
@@ -1426,8 +1493,10 @@ export component HudDetailsView inherits Rectangle {
                     VerticalLayout {
                         alignment: center;
                         HudPillButton {
-                            text: @tr("More") + " ▾";
+                            text: @tr("More");
+                            trailing-glyph: "caret-down";
                             variant: "neutral";
+                            min-pill-width: 86px;
                             clicked => {
                                 root.theme-menu-open = false;
                                 root.more-open = !root.more-open;

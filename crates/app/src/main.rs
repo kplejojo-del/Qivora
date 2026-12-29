@@ -67,6 +67,9 @@ pub(crate) struct AddState {
     early_id: Option<u64>,
     /// links that came in while the window was busy with another one
     waiting: std::collections::VecDeque<PendingOpen>,
+    /// resolved video qualities when a YouTube / video page URL is pasted directly
+    yt_info: Option<swiftget_engine::ytdlp::YtInfo>,
+    yt_page_url: String,
 }
 
 /// A "Download File Info" request waiting for the window.
@@ -87,9 +90,37 @@ pub(crate) struct Ctx {
     add_state: Arc<Mutex<AddState>>,
 }
 
+/// Live rolling speed chart and per-connection speed estimator for a progress window.
+pub(crate) struct ProgressMetrics {
+    speed_samples: std::collections::VecDeque<f64>,
+    last_sample_at: Option<std::time::Instant>,
+    last_seg_pos: Vec<(u64, u64)>,
+    seg_speeds: Vec<f64>,
+    last_seg_at: Option<std::time::Instant>,
+}
+
+impl Default for ProgressMetrics {
+    fn default() -> Self {
+        Self {
+            speed_samples: std::collections::VecDeque::with_capacity(40),
+            last_sample_at: None,
+            last_seg_pos: Vec::new(),
+            seg_speeds: Vec::new(),
+            last_seg_at: None,
+        }
+    }
+}
+
 /// A progress window and its connections list (updated in place, so it
 /// doesn't flicker when refreshed 10 times a second).
-type ProgressWin = (DetailsDialog, Rc<VecModel<SegView>>);
+pub(crate) struct ProgressEntry {
+    dlg: DetailsDialog,
+    segs: Rc<VecModel<SegView>>,
+    pairs: Rc<VecModel<ConnPair>>,
+    metrics: RefCell<ProgressMetrics>,
+}
+
+type ProgressWin = ProgressEntry;
 
 /// A download waiting for the answer of the "Duplicate download link" window.
 pub(crate) struct PendingAdd {
@@ -692,8 +723,10 @@ fn wire_main(ui: &Ui) {
         main.on_set_theme(move |m| {
             let mut s = ui.ctx.mgr.settings();
             let prev_hud = s.progress_theme;
-            s.theme = m.clamp(0, 10) as u32;
-            if m == 9 {
+            s.theme = m.clamp(0, 11) as u32;
+            if m == 11 {
+                s.progress_theme = 3;
+            } else if m == 9 {
                 s.progress_theme = 1;
             } else if m == 10 {
                 s.progress_theme = 2;
@@ -1308,6 +1341,14 @@ fn wire_add(ui: &Ui) {
         });
     }
     {
+        let ctx = ui.ctx.clone();
+        add.on_quality_changed(move |idx| {
+            if let Some(d) = ctx.add.upgrade() {
+                apply_add_quality(&ctx, &d, idx.max(0) as usize);
+            }
+        });
+    }
+    {
         let w = add.as_weak();
         add.on_browse(move || {
             let Some(d) = w.upgrade() else { return };
@@ -1769,6 +1810,7 @@ pub(crate) const FONTS: [&str; 7] = ["", "Tahoma", "Arial", "Calibri", "Verdana"
 pub(crate) struct Look {
     pub mode: i32,
     pub progress_theme: i32,
+    pub animations: bool,
     /// 0.8 ..= 1.5
     pub scale: f32,
     pub family: String,
@@ -1781,8 +1823,9 @@ pub(crate) struct Look {
 impl Look {
     pub(crate) fn of(s: &Settings) -> Look {
         Look {
-            mode: s.theme.min(10) as i32,
-            progress_theme: s.progress_theme.min(2) as i32,
+            mode: s.theme.min(11) as i32,
+            progress_theme: s.progress_theme.min(3) as i32,
+            animations: s.ui_animations,
             scale: s.font_scale.clamp(80, 150) as f32 / 100.0,
             family: if FONTS.contains(&s.font_family.as_str()) { s.font_family.clone() } else { String::new() },
             background: s.background_image.clone(),
@@ -1815,18 +1858,19 @@ fn background_image(path: &str) -> Option<slint::Image> {
 /// Set the theme on every open window (each window has its own copy).
 pub(crate) fn apply_theme(ui: &Ui, mode: i32) {
     let mut look = Look::of(&ui.ctx.mgr.settings());
-    look.mode = mode.clamp(0, 10);
+    look.mode = mode.clamp(0, 11);
     apply_look(ui, &look);
 }
 
-/// Switch between the 3 UI themes (0 Classic, 1 Cyber Purple, 2 Neon Blue) and persist immediately.
+/// Switch between the UI themes (0 Classic, 1 Cyber Purple, 2 Neon Blue, 3 Space Portal) and persist immediately.
 pub(crate) fn set_hud_theme(ui: &Ui, hud: i32) {
-    let hud = hud.clamp(0, 2);
+    let hud = hud.clamp(0, 3);
     let mut s = ui.ctx.mgr.settings();
     s.progress_theme = hud as u32;
     s.theme = match hud {
         1 => 9,
         2 => 10,
+        3 => 11,
         _ => 0,
     };
     let _ = ui.ctx.mgr.set_settings(s.clone());
@@ -1837,11 +1881,19 @@ pub(crate) fn set_hud_theme(ui: &Ui, hud: i32) {
 fn resize_progress_windows_for_theme(ui: &Ui, hud: i32) {
     let map = ui.progress.clone();
     slint::Timer::single_shot(Duration::from_millis(1), move || {
-        let target_w = if hud > 0 { 760.0f32 } else { 560.0f32 };
-        let min_h = if hud > 0 { 335.0f32 } else { 260.0f32 };
-        for (d, _) in map.borrow().values() {
-            let h = d.get_content_height().max(min_h);
-            d.window().set_size(slint::LogicalSize::new(target_w, h));
+        let target_w = match hud {
+            3 => 960.0f32,
+            1 | 2 => 760.0f32,
+            _ => 560.0f32,
+        };
+        let min_h = match hud {
+            3 => 310.0f32,
+            1 | 2 => 335.0f32,
+            _ => 260.0f32,
+        };
+        for entry in map.borrow().values() {
+            let h = entry.dlg.get_content_height().max(min_h);
+            entry.dlg.window().set_size(slint::LogicalSize::new(target_w, h));
         }
     });
 }
@@ -1850,6 +1902,7 @@ fn set_theme_of(t: Theme<'_>, look: &Look) {
     t.set_rtl(i18n::is_rtl());
     t.set_mode(look.mode);
     t.set_hud_theme(look.progress_theme);
+    t.set_animations(look.animations);
     t.set_font_scale(look.scale);
     t.set_font_family(look.family.clone().into());
 }
@@ -1885,8 +1938,8 @@ pub(crate) fn apply_look(ui: &Ui, look: &Look) {
             set_theme_of(d.global::<Theme>(), look);
         }
     });
-    for (d, _) in ui.progress.borrow().values() {
-        set_theme_of(d.global::<Theme>(), look);
+    for entry in ui.progress.borrow().values() {
+        set_theme_of(entry.dlg.global::<Theme>(), look);
     }
     // the main window only: the picture behind it
     if let Some(m) = ui.ctx.main.upgrade() {
@@ -2050,11 +2103,15 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
         st.origin_url = url.clone();
         st.probe = None;
         st.probe_url.clear();
+        st.yt_info = None;
+        st.yt_page_url.clear();
         // a name from the browser is final; one guessed from the URL is not
         st.auto_path = if name_hint.is_some() { String::new() } else { path };
         st.probe_seq += 1;
     }
     d.set_url(url.clone().into());
+    d.set_quality_names(ModelRc::default());
+    d.set_quality_index(0);
     d.set_description(SharedString::new());
     d.set_remember_path(false);
     d.set_size_text(SharedString::new());
@@ -2077,8 +2134,9 @@ pub(crate) fn open_add_dialog(ctx: &Ctx, url: String, headers: RequestHeaders, n
     d.set_info_error(false);
     d.set_probing(false);
     open_window!(d);
-    // it already downloads while the window is open
-    if !url.is_empty() && s.start_while_info && ctx.mgr.find_url(&url).is_none() {
+    let is_video_page = st_is_video_page(&url, ctx);
+    // it already downloads while the window is open (skip for video pages until quality is chosen)
+    if !url.is_empty() && !is_video_page && s.start_while_info && ctx.mgr.find_url(&url).is_none() {
         let path = PathBuf::from(d.get_save_as().as_str());
         let st = ctx.add_state.lock().unwrap();
         let req = NewDownload {
@@ -2126,21 +2184,131 @@ pub(crate) fn early_download(ctx: &Ctx) -> Option<u64> {
     ctx.add_state.lock().unwrap().early_id
 }
 
+fn st_is_video_page(url: &str, ctx: &Ctx) -> bool {
+    if url.is_empty() {
+        return false;
+    }
+    let has_source = ctx.add_state.lock().unwrap().extra.source_page.is_some();
+    !has_source && swiftget_engine::ytdlp::is_video_page_url(url)
+}
+
+/// Apply the selected YouTube / video quality inside "Download File Info".
+fn apply_add_quality(ctx: &Ctx, d: &AddDialog, idx: usize) {
+    let picked = {
+        let st = ctx.add_state.lock().unwrap();
+        st.yt_info.as_ref().and_then(|info| {
+            let opt = info.options.get(idx).or_else(|| info.options.first())?;
+            Some((info.title.clone(), info.site.clone(), opt.clone(), st.yt_page_url.clone()))
+        })
+    };
+    let Some((title, site, opt, page_url)) = picked else { return };
+    let clean = filename::sanitize(&title);
+    let file_name = if opt.quality == "mp3" {
+        format!("{clean}.mp3")
+    } else if opt.quality == "audio" {
+        format!("{clean}.{}", opt.ext)
+    } else {
+        format!("{clean} [{}].{}", opt.quality, opt.ext)
+    };
+    let path = show_name_in_dialog(ctx, d, &file_name, &page_url);
+    {
+        let mut st = ctx.add_state.lock().unwrap();
+        st.auto_path = path;
+        st.headers = RequestHeaders::default();
+        swiftget_engine::ytdlp::apply_headers(&mut st.headers, &opt.headers);
+        st.extra = VideoExtra {
+            audio_url: opt.audio_url.clone(),
+            source_page: Some(page_url),
+            source_key: Some(opt.key.clone()),
+        };
+    }
+    let size_text = if opt.size > 0 {
+        fmt_size(opt.size)
+    } else {
+        t("Unknown size")
+    };
+    d.set_size_text(size_text.into());
+    let detail = if opt.audio_url.is_some() {
+        t("Video + audio, joined after download")
+    } else if opt.quality == "mp3" {
+        t("Audio · MP3 192k")
+    } else {
+        t("Resume supported")
+    };
+    let site_prefix = if site.is_empty() { String::new() } else { format!("{site}  ·  ") };
+    d.set_info(format!("{site_prefix}{}  ·  {detail}", opt.label).into());
+    d.set_info_error(false);
+    d.set_warning(SharedString::new());
+    d.set_can_use_browser(false);
+}
+
 /// Ask the server about the file in the background, then show the result.
 fn start_probe(ctx: &Ctx, url: String) {
     let Some(d) = ctx.add.upgrade() else { return };
-    let (seq, mut headers) = {
+    let (seq, mut headers, resolve_video) = {
         let mut st = ctx.add_state.lock().unwrap();
         st.probe_seq += 1;
         st.probe = None;
-        (st.probe_seq, st.headers.clone())
+        st.yt_info = None;
+        st.yt_page_url.clear();
+        let is_vid = st.extra.source_page.is_none() && swiftget_engine::ytdlp::is_video_page_url(&url);
+        (st.probe_seq, st.headers.clone(), is_vid)
     };
+    d.set_quality_names(ModelRc::default());
+    d.set_quality_index(0);
     if d.get_use_login() && !d.get_user().trim().is_empty() {
         headers.auth = Some((d.get_user().trim().to_string(), d.get_password().to_string()));
     }
     d.set_probing(true);
     d.set_info_error(false);
     let ctx2 = ctx.clone();
+    if resolve_video {
+        d.set_info(t("Getting video qualities…").into());
+        ctx.rt.spawn_blocking(move || {
+            let result = swiftget_engine::ytdlp::resolve(&url, None);
+            let _ = slint::invoke_from_event_loop(move || {
+                let Some(d) = ctx2.add.upgrade() else { return };
+                let mut st = ctx2.add_state.lock().unwrap();
+                if st.probe_seq != seq {
+                    return;
+                }
+                d.set_probing(false);
+                match result {
+                    Ok(info) => {
+                        let labels: Vec<SharedString> = info
+                            .options
+                            .iter()
+                            .map(|o| {
+                                if o.sub.is_empty() || o.sub == "size unknown" {
+                                    o.label.clone().into()
+                                } else {
+                                    format!("{}  —  {}", o.label, o.sub).into()
+                                }
+                            })
+                            .collect();
+                        // Default to 1080p MP4 if available, otherwise the highest available quality
+                        let default_idx = info
+                            .options
+                            .iter()
+                            .position(|o| o.key == "1080p|MP4")
+                            .or_else(|| info.options.iter().position(|o| o.key == "720p|MP4"))
+                            .unwrap_or(0);
+                        st.yt_info = Some(info);
+                        st.yt_page_url = url;
+                        drop(st);
+                        d.set_quality_names(ModelRc::new(VecModel::from(labels)));
+                        d.set_quality_index(default_idx as i32);
+                        apply_add_quality(&ctx2, &d, default_idx);
+                    }
+                    Err(e) => {
+                        d.set_info(err_text(&format!("{e:#}")).into());
+                        d.set_info_error(true);
+                    }
+                }
+            });
+        });
+        return;
+    }
     ctx.rt.spawn(async move {
         let result = ctx2.mgr.probe(&url, &headers).await;
         let _ = slint::invoke_from_event_loop(move || {
@@ -2228,9 +2396,30 @@ fn confirm_add(ui: &Ui, start: bool) {
     let req = {
         let mut st = ctx.add_state.lock().unwrap();
         st.probe_seq += 1;
-        let probe = if st.probe_url == url { st.probe.clone() } else { None };
-        // the video extras belong to the original link only
-        let extra = if st.origin_url == url { st.extra.clone() } else { VideoExtra::default() };
+        let yt_opt = if st.yt_page_url == url {
+            let idx = d.get_quality_index().max(0) as usize;
+            st.yt_info.as_ref().and_then(|info| info.options.get(idx).or_else(|| info.options.first())).cloned()
+        } else {
+            None
+        };
+        let probe = if st.probe_url == url && yt_opt.is_none() { st.probe.clone() } else { None };
+        // the video extras belong to the original link only (or the resolved quality)
+        let (final_url, extra, mut headers) = if let Some(opt) = yt_opt {
+            let mut h = RequestHeaders::default();
+            swiftget_engine::ytdlp::apply_headers(&mut h, &opt.headers);
+            (
+                opt.video_url,
+                VideoExtra {
+                    audio_url: opt.audio_url,
+                    source_page: Some(url.clone()),
+                    source_key: Some(opt.key),
+                },
+                h,
+            )
+        } else {
+            let extra = if st.origin_url == url { st.extra.clone() } else { VideoExtra::default() };
+            (url.clone(), extra, st.headers.clone())
+        };
         // "Download Later" puts it in the chosen queue
         let queue = if start {
             None
@@ -2238,11 +2427,10 @@ fn confirm_add(ui: &Ui, start: bool) {
             settings.queues.get(d.get_queue_index().max(0) as usize).map(|q| q.id)
         };
         let description = d.get_description().trim().to_string();
-        let mut headers = st.headers.clone();
         headers.auth = (d.get_use_login() && !d.get_user().trim().is_empty())
             .then(|| (d.get_user().trim().to_string(), d.get_password().to_string()));
         NewDownload {
-            url: url.clone(),
+            url: final_url,
             file_name: name,
             save_dir: dir,
             headers,
@@ -2359,8 +2547,8 @@ pub(crate) fn show_progress_for_start(ui: &Ui, id: u64) {
         0 => open_progress(ui, id),
         1 => {
             open_progress(ui, id);
-            if let Some((d, _)) = ui.progress.borrow().get(&id) {
-                d.window().set_minimized(true);
+            if let Some(entry) = ui.progress.borrow().get(&id) {
+                entry.dlg.window().set_minimized(true);
             }
         }
         _ => {}
@@ -2914,12 +3102,12 @@ pub(crate) fn refresh(ui: &Ui) {
 
 pub(crate) fn open_progress(ui: &Ui, id: u64) {
     let Some(v) = ui.ctx.mgr.get(id) else { return };
-    if let Some((d, segs)) = ui.progress.borrow().get(&id) {
+    if let Some(entry) = ui.progress.borrow().get(&id) {
         // back from next to the clock
         tray::remove_download(id);
-        fill_details(d, segs, &v);
-        open_window!(d);
-        d.window().set_minimized(false);
+        fill_details(&entry.dlg, &entry.segs, &entry.pairs, &mut entry.metrics.borrow_mut(), &v);
+        open_window!(entry.dlg);
+        entry.dlg.window().set_minimized(false);
         return;
     }
     let Ok(d) = DetailsDialog::new() else { return };
@@ -3042,6 +3230,17 @@ pub(crate) fn open_progress(ui: &Ui, id: u64) {
         });
     }
     {
+        let ui2 = ui.clone();
+        d.on_toggle_animations(move |on| {
+            let mut s = ui2.ctx.mgr.settings();
+            if s.ui_animations != on {
+                s.ui_animations = on;
+                let _ = ui2.ctx.mgr.set_settings(s.clone());
+                apply_look(&ui2, &Look::of(&s));
+            }
+        });
+    }
+    {
         let w = d.as_weak();
         d.on_start_resize(move || {
             if let Some(d) = w.upgrade() {
@@ -3073,13 +3272,33 @@ pub(crate) fn open_progress(ui: &Ui, id: u64) {
         });
     }
     let segs = Rc::new(VecModel::<SegView>::default());
+    let pairs = Rc::new(VecModel::<ConnPair>::default());
+    let mut metrics = ProgressMetrics::default();
     d.set_segs(ModelRc::from(segs.clone()));
-    fill_details(&d, &segs, &v);
-    let init_w = if settings.progress_theme.min(2) > 0 { 760.0f32 } else { 560.0f32 };
-    let init_h = d.get_content_height().max(if settings.progress_theme.min(2) > 0 { 510.0 } else { 400.0 });
+    d.set_conn_pairs(ModelRc::from(pairs.clone()));
+    fill_details(&d, &segs, &pairs, &mut metrics, &v);
+    let cur_hud = settings.progress_theme.min(3);
+    let init_w = match cur_hud {
+        3 => 960.0f32,
+        1 | 2 => 760.0f32,
+        _ => 560.0f32,
+    };
+    let init_h = d.get_content_height().max(match cur_hud {
+        3 => 540.0,
+        1 | 2 => 510.0,
+        _ => 400.0,
+    });
     d.window().set_size(slint::LogicalSize::new(init_w, init_h));
     open_window!(d);
-    ui.progress.borrow_mut().insert(id, (d, segs));
+    ui.progress.borrow_mut().insert(
+        id,
+        ProgressEntry {
+            dlg: d,
+            segs,
+            pairs,
+            metrics: RefCell::new(metrics),
+        },
+    );
 }
 
 /// The X of a download's window: the download stops (it can be resumed).
@@ -3109,8 +3328,8 @@ fn tray_tip(v: &DownloadView) -> (String, Option<f32>) {
 
 fn close_progress(map: &Rc<RefCell<HashMap<u64, ProgressWin>>>, id: u64) {
     tray::remove_download(id);
-    if let Some((d, _)) = map.borrow().get(&id) {
-        let _ = d.hide();
+    if let Some(entry) = map.borrow().get(&id) {
+        let _ = entry.dlg.hide();
     }
     let map = map.clone();
     slint::Timer::single_shot(Duration::from_millis(1), move || {
@@ -3127,10 +3346,10 @@ fn update_progress_windows(ui: &Ui) {
             Some(v) => {
                 let (tip, progress) = tray_tip(&v);
                 tray::update_download(id, &tip, progress);
-                if let Some((d, segs)) = ui.progress.borrow().get(&id) {
-                    fill_details(d, segs, &v);
+                if let Some(entry) = ui.progress.borrow().get(&id) {
+                    fill_details(&entry.dlg, &entry.segs, &entry.pairs, &mut entry.metrics.borrow_mut(), &v);
                     // also on the window's taskbar button (seen when it is minimized)
-                    winfx::taskbar_progress(d.window(), taskbar_state(&v));
+                    winfx::taskbar_progress(entry.dlg.window(), taskbar_state(&v));
                 }
             }
             None => close_progress(&ui.progress, id),
@@ -3158,7 +3377,87 @@ fn taskbar_state(v: &DownloadView) -> winfx::TaskbarProgress {
     }
 }
 
-fn fill_details(d: &DetailsDialog, model: &VecModel<SegView>, v: &DownloadView) {
+/// Format a chart Y-axis tick speed cleanly (`7.00 MB/s` or `500 KB/s`).
+fn fmt_chart_rate(bytes_per_sec: f64, use_mb: bool) -> SharedString {
+    if use_mb {
+        format!("{:.2} MB/s", bytes_per_sec / (1024.0 * 1024.0)).into()
+    } else {
+        format!("{:.0} KB/s", bytes_per_sec / 1024.0).into()
+    }
+}
+
+/// Build smooth monotone cubic-Bezier SVG path strings (`line` and closed `fill`) in `(viewbox_w x 100)` viewbox.
+fn build_speed_chart_paths(samples: &std::collections::VecDeque<f64>, top_scale: f64, viewbox_w: f64) -> (String, String, f32) {
+    use std::fmt::Write;
+    let w = viewbox_w.clamp(120.0, 2000.0);
+    const H: f64 = 100.0;
+    if samples.is_empty() || top_scale <= 0.0 {
+        return (
+            format!("M 0.0 99.0 L {w:.1} 99.0"),
+            format!("M 0.0 99.0 L {w:.1} 99.0 L {w:.1} 100.0 L 0.0 100.0 Z"),
+            0.99,
+        );
+    }
+    let n = samples.len();
+    let pts: Vec<(f64, f64)> = if n == 1 {
+        let y = H - (samples[0] / top_scale).clamp(0.0, 0.97) * H;
+        vec![(0.0, H - 1.0), (w, y)]
+    } else {
+        samples
+            .iter()
+            .enumerate()
+            .map(|(i, &val)| {
+                let x = (i as f64 / (n - 1) as f64) * w;
+                let y = H - (val / top_scale).clamp(0.0, 0.97) * H;
+                (x, y.clamp(2.0, H - 0.8))
+            })
+            .collect()
+    };
+
+    let mut line = String::with_capacity(pts.len() * 36);
+    let _ = write!(line, "M {:.1} {:.1}", pts[0].0, pts[0].1);
+    for i in 0..(pts.len() - 1) {
+        let p0 = if i > 0 { pts[i - 1] } else { pts[i] };
+        let p1 = pts[i];
+        let p2 = pts[i + 1];
+        let p3 = if i + 2 < pts.len() { pts[i + 2] } else { pts[i + 1] };
+        let dx = (p2.0 - p1.0) * 0.35;
+        let m1 = (p2.1 - p0.1) / (p2.0 - p0.0).max(1.0);
+        let m2 = (p3.1 - p1.1) / (p3.0 - p1.0).max(1.0);
+        let c1x = p1.0 + dx;
+        let c1y = (p1.1 + m1 * dx).clamp(1.5, H - 0.5);
+        let c2x = p2.0 - dx;
+        let c2y = (p2.1 - m2 * dx).clamp(1.5, H - 0.5);
+        let _ = write!(line, " C {:.1} {:.1} {:.1} {:.1} {:.1} {:.1}", c1x, c1y, c2x, c2y, p2.0, p2.1);
+    }
+    let mut fill = line.clone();
+    let _ = write!(fill, " L {:.1} {:.1} L 0.0 {:.1} Z", w, H, H);
+    let dot_y = (pts.last().map(|p| p.1).unwrap_or(H) / H) as f32;
+    (line, fill, dot_y.clamp(0.02, 0.99))
+}
+
+fn empty_seg_view() -> SegView {
+    SegView {
+        idx: 0,
+        finished: false,
+        start: 0.0,
+        done: 0.0,
+        seg_progress: 0.0,
+        number: SharedString::default(),
+        downloaded: SharedString::default(),
+        speed: SharedString::default(),
+        info: SharedString::default(),
+        busy: false,
+    }
+}
+
+fn fill_details(
+    d: &DetailsDialog,
+    model: &VecModel<SegView>,
+    pairs_model: &VecModel<ConnPair>,
+    metrics: &mut ProgressMetrics,
+    v: &DownloadView,
+) {
     let pct = v.progress();
     d.set_name(v.file_name.clone().into());
     d.set_kind(if v.kind == DownloadKind::Torrent { "torrent" } else { kind_for(&v.file_name) }.into());
@@ -3185,7 +3484,12 @@ fn fill_details(d: &DetailsDialog, model: &VecModel<SegView>, v: &DownloadView) 
     };
     d.set_conn_status(conn_status.into());
     d.set_conn_online(conn_online);
-    d.set_size(v.total_size.map(fmt_size).unwrap_or_else(|| t("Unknown")).into());
+    d.set_size(
+        v.total_size
+            .map(fmt_size)
+            .unwrap_or_else(|| if v.downloaded > 0 { fmt_size(v.downloaded) } else { t("Unknown") })
+            .into(),
+    );
     let short_done = fmt_size(v.downloaded);
     d.set_downloaded_short(short_done.clone().into());
     let done = if v.parts_total > 0 && v.total_size.is_none() {
@@ -3194,7 +3498,8 @@ fn fill_details(d: &DetailsDialog, model: &VecModel<SegView>, v: &DownloadView) 
         format!("{} ({:.2} %)", short_done, pct * 100.0)
     };
     d.set_downloaded(done.into());
-    let speed = if v.speed > 0.0 { format!("{}/s", fmt_size(v.speed as u64)) } else { "—".into() };
+    let live_speed = if v.status.is_running() && v.speed > 0.0 { v.speed } else { 0.0 };
+    let speed = if live_speed > 0.0 { format!("{}/s", fmt_size(live_speed as u64)) } else { "0 B/s".into() };
     d.set_speed(speed.into());
     d.set_eta(v.eta_secs.map(fmt_duration).unwrap_or_else(|| "—".into()).into());
     d.set_resumable(t(if v.resumable { "Yes" } else { "No" }).into());
@@ -3203,7 +3508,76 @@ fn fill_details(d: &DetailsDialog, model: &VecModel<SegView>, v: &DownloadView) 
     d.set_progress(pct);
     d.set_state(state_of(v.status));
 
-    // connections, in file order
+    // ---- Real-time Speed rolling history (sampled every ~220 ms, up to 32 points) ----
+    let now = std::time::Instant::now();
+    let should_sample = match metrics.last_sample_at {
+        None => true,
+        Some(prev) => now.duration_since(prev) >= Duration::from_millis(220),
+    };
+    if should_sample {
+        metrics.last_sample_at = Some(now);
+        if metrics.speed_samples.is_empty() {
+            // Start cleanly from origin (0) on the bottom-left
+            metrics.speed_samples.push_back(0.0);
+        }
+        // Avoid accumulating leading zeros before the first HTTP bytes arrive
+        if !(metrics.speed_samples.len() == 1 && live_speed <= 0.0) {
+            if metrics.speed_samples.len() >= 32 {
+                metrics.speed_samples.pop_front();
+            }
+            metrics.speed_samples.push_back(live_speed);
+        }
+    } else if metrics.speed_samples.len() > 1 {
+        if let Some(back) = metrics.speed_samples.back_mut() {
+            *back = (*back * 0.55) + (live_speed * 0.45);
+        }
+    }
+
+    let peak = metrics
+        .speed_samples
+        .iter()
+        .copied()
+        .fold(live_speed, f64::max)
+        .max(64.0 * 1024.0);
+    let mb = 1024.0 * 1024.0;
+    let (top_scale, use_mb) = if peak >= 0.6 * mb {
+        // Round up to a clean 6-step MB/s ceiling (minimum 1.2 MB/s, or integer MB/s steps)
+        let peak_mb = (peak * 1.18) / mb;
+        let step_mb = if peak_mb <= 1.5 {
+            0.25
+        } else if peak_mb <= 3.0 {
+            0.5
+        } else if peak_mb <= 12.0 {
+            1.0
+        } else if peak_mb <= 30.0 {
+            5.0
+        } else {
+            (peak_mb / 6.0).ceil()
+        };
+        let top_mb = ((peak_mb / step_mb).ceil().max(6.0)) * step_mb;
+        (top_mb * mb, true)
+    } else {
+        let peak_kb = (peak * 1.18) / 1024.0;
+        let step_kb = if peak_kb <= 300.0 { 50.0 } else { 100.0 };
+        let top_kb = ((peak_kb / step_kb).ceil().max(6.0)) * step_kb;
+        (top_kb * 1024.0, false)
+    };
+    let step = top_scale / 6.0;
+    d.set_speed_y6(fmt_chart_rate(step * 6.0, use_mb));
+    d.set_speed_y5(fmt_chart_rate(step * 5.0, use_mb));
+    d.set_speed_y4(fmt_chart_rate(step * 4.0, use_mb));
+    d.set_speed_y3(fmt_chart_rate(step * 3.0, use_mb));
+    d.set_speed_y2(fmt_chart_rate(step * 2.0, use_mb));
+    d.set_speed_y1(fmt_chart_rate(step * 1.0, use_mb));
+
+    let viewbox_w = ((d.get_speed_plot_ratio() as f64) * 100.0).clamp(200.0, 1400.0);
+    d.set_speed_viewbox_w(viewbox_w as f32);
+    let (line_svg, fill_svg, dot_y) = build_speed_chart_paths(&metrics.speed_samples, top_scale, viewbox_w);
+    d.set_speed_line_path(line_svg.into());
+    d.set_speed_fill_path(fill_svg.into());
+    d.set_speed_dot_y(dot_y);
+
+    // ---- Connections, in file order + live per-connection speeds & 2-column ConnPair model ----
     let base = v
         .segments
         .iter()
@@ -3213,30 +3587,150 @@ fn fill_details(d: &DetailsDialog, model: &VecModel<SegView>, v: &DownloadView) 
         .unwrap_or(0);
     let mut segs: Vec<(u64, u64, u64, bool)> = v.segments.clone();
     segs.sort_by_key(|s| s.0);
+
+    // Estimate per-segment transfer speed using byte delta over elapsed time (EMA smoothed)
+    let dt = metrics
+        .last_seg_at
+        .map(|prev| now.duration_since(prev).as_secs_f64())
+        .unwrap_or(0.0);
+    if metrics.seg_speeds.len() != segs.len() {
+        metrics.seg_speeds.resize(segs.len(), 0.0);
+        metrics.last_seg_pos = segs.iter().map(|s| (s.0, s.1)).collect();
+        metrics.last_seg_at = Some(now);
+    } else if dt >= 0.22 {
+        for (i, &(start, pos, end, active)) in segs.iter().enumerate() {
+            let prev_pos = if metrics.last_seg_pos.get(i).map(|p| p.0) == Some(start) {
+                metrics.last_seg_pos[i].1
+            } else {
+                pos
+            };
+            let inst = if active && pos < end && v.status.is_running() {
+                (pos.saturating_sub(prev_pos) as f64) / dt
+            } else {
+                0.0
+            };
+            metrics.seg_speeds[i] = if active && v.status.is_running() {
+                if metrics.seg_speeds[i] <= 0.0 {
+                    inst
+                } else {
+                    metrics.seg_speeds[i] * 0.62 + inst * 0.38
+                }
+            } else {
+                0.0
+            };
+            metrics.last_seg_pos[i] = (start, pos);
+        }
+        metrics.last_seg_at = Some(now);
+    }
+
+    let active_seg_count = segs
+        .iter()
+        .filter(|&&(_, pos, end, active)| pos < end && active && v.status.is_running())
+        .count();
+
     let rows: Vec<SegView> = if base == 0 {
         Vec::new()
     } else {
+        let sum_seg_spd: f64 = metrics.seg_speeds.iter().sum();
         segs.iter()
             .enumerate()
-            .map(|(i, (start, pos, end, active))| SegView {
-                idx: i as i32,
-                finished: pos >= end,
-                start: *start as f32 / base as f32,
-                done: *pos as f32 / base as f32,
-                number: (i + 1).to_string().into(),
-                downloaded: fmt_size(pos.saturating_sub(*start)).into(),
-                info: if pos >= end {
-                    t("Finished").into()
-                } else if *active && v.status.is_running() {
-                    t("Receiving data…").into()
+            .map(|(i, (start, pos, end, active))| {
+                let busy = pos < end && *active && v.status.is_running();
+                let span = end.saturating_sub(*start);
+                let seg_done = pos.saturating_sub(*start);
+                let seg_progress = if pos >= end {
+                    1.0
+                } else if span > 0 && *end != u64::MAX {
+                    (seg_done as f32 / span as f32).clamp(0.0, 1.0)
                 } else {
-                    t("Waiting").into()
-                },
-                busy: pos < end && *active && v.status.is_running(),
+                    pct
+                };
+                let est_spd = if busy {
+                    let raw = metrics.seg_speeds.get(i).copied().unwrap_or(0.0);
+                    if raw > 0.0 {
+                        raw
+                    } else if sum_seg_spd <= 0.0 && active_seg_count > 0 && live_speed > 0.0 {
+                        live_speed / (active_seg_count as f64)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let spd_str = if est_spd > 0.0 {
+                    format!("{}/s", fmt_size(est_spd as u64))
+                } else if pos >= end {
+                    t("Done")
+                } else {
+                    "0 B/s".to_string()
+                };
+                SegView {
+                    idx: i as i32,
+                    finished: pos >= end,
+                    start: *start as f32 / base as f32,
+                    done: *pos as f32 / base as f32,
+                    seg_progress,
+                    number: (i + 1).to_string().into(),
+                    downloaded: fmt_size(seg_done).into(),
+                    speed: spd_str.into(),
+                    info: if pos >= end {
+                        t("Finished").into()
+                    } else if busy {
+                        t("Receiving data…").into()
+                    } else {
+                        t("Waiting").into()
+                    },
+                    busy,
+                }
             })
             .collect()
     };
+
+    // For single-stream / HLS / Torrent downloads where segments list is empty, show real active connection(s)
+    let display_rows: Vec<SegView> = if !rows.is_empty() {
+        rows.clone()
+    } else if v.downloaded > 0 || v.status.is_running() {
+        let count = (v.active_connections as usize).clamp(1, 8);
+        let per_spd = if live_speed > 0.0 { live_speed / (count as f64) } else { 0.0 };
+        let per_dl = v.downloaded / (count as u64).max(1);
+        (0..count)
+            .map(|i| SegView {
+                idx: i as i32,
+                finished: v.status == Status::Completed,
+                start: 0.0,
+                done: pct,
+                seg_progress: pct,
+                number: (i + 1).to_string().into(),
+                downloaded: fmt_size(per_dl).into(),
+                speed: if per_spd > 0.0 { format!("{}/s", fmt_size(per_spd as u64)).into() } else { "0 B/s".into() },
+                info: if v.status.is_running() { t("Receiving data…").into() } else { t("Waiting").into() },
+                busy: v.status.is_running(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let total_conns = display_rows.len() as i32;
+    let active_conns = display_rows.iter().filter(|r| r.busy).count() as i32;
+    d.set_total_conns(total_conns);
+    d.set_active_conns(active_conns);
+
+    // Pair into 2 balanced columns: #1..#half on left, #(half+1)..#N on right (matching reference #1..#4 | #5..#8)
+    let half = display_rows.len().div_ceil(2);
+    let mut pairs = Vec::with_capacity(half);
+    for r in 0..half {
+        let left = display_rows[r].clone();
+        let (has_right, right) = if r + half < display_rows.len() {
+            (true, display_rows[r + half].clone())
+        } else {
+            (false, empty_seg_view())
+        };
+        pairs.push(ConnPair { left, has_right, right });
+    }
+
     update_model(model, rows);
+    update_model(pairs_model, pairs);
 }
 
 #[cfg(test)]
@@ -3258,5 +3752,18 @@ mod tests {
         let l = expand_pattern("https://example.com/*.pdf", true, "a", "c", 1).unwrap();
         assert_eq!(l.len(), 3);
         assert!(expand_pattern("https://example.com/x.pdf", false, "1", "2", 1).is_err());
+    }
+
+    #[test]
+    fn speed_chart_svg_paths_stay_in_viewbox() {
+        let mut s = std::collections::VecDeque::new();
+        s.push_back(0.0);
+        s.push_back(2.5 * 1024.0 * 1024.0);
+        s.push_back(5.61 * 1024.0 * 1024.0);
+        let (line, fill, dot_y) = super::build_speed_chart_paths(&s, 7.0 * 1024.0 * 1024.0, 460.0);
+        assert!(line.starts_with("M 0.0 "));
+        assert!(line.contains(" C "));
+        assert!(fill.ends_with(" Z"));
+        assert!((0.02..=0.99).contains(&dot_y));
     }
 }
